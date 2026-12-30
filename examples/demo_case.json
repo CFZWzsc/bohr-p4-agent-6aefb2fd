@@ -1,0 +1,15 @@
+{
+  "case_id": "demo-lab-assay-v1",
+  "title": "Synthetic Three-Cohort Polymer Assay Demo",
+  "description": "Clean-room demonstration case exercising schema sniffing, true-zero preservation, sentinel/LOD detection, duplicate flagging, robust hypothesis testing, OLS, fold-local CV, and companion deliverables.",
+  "data_file": "demo_observations.csv",
+  "group_column": "formulation",
+  "value_column": "modulus_mpa",
+  "id_column": "specimen_id",
+  "alpha": 0.05,
+  "output_contract": {
+    "analysis_result": "Structured statistical, cleaning, OLS, CV, and sensitivity summary.",
+    "reproducibility_evidence": "SHA-256 hashes, stage DAG ledger, and standalone reproduction command.",
+    "anomaly_notes": "Zero-imputation QC counts, true-zero protection, sentinel/LOD flags, duplicates, and outliers."
+  }
+}
