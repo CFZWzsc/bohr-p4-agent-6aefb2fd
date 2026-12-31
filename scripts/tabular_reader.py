@@ -23,7 +23,10 @@ except ImportError:
 TABULAR_EXTS = {".csv", ".tsv", ".tab", ".json", ".jsonl", ".xlsx", ".data"}
 SQLITE_EXTS = {".db", ".sqlite", ".sqlite3"}
 TEXT_DOC_EXTS = {".md", ".txt", ".yaml", ".yml"}
-SKIP_CASE_NAMES = {"case.json", "input.json", "demo_case.json", "result.json", "agent_overlay.json"}
+SKIP_CASE_NAMES = {
+    "case.json", "input.json", "demo_case.json", "result.json",
+    "strata_v4_state.json", "strata_v4_synthesis.json", "strata_v4_repro_verify.json",
+}
 ID_HINTS = ("id", "uuid", "code", "index", "idx", "key", "specimen", "sample_id", "record_id", "row_id")
 GROUP_HINTS = ("group", "class", "species", "cultivar", "label", "target_class", "cohort", "treatment", "category", "formulation", "batch", "arm")
 DERIVED_GROUP_HINTS = ("grade", "tier", "band", "bucket", "bin", "level", "rating", "rank_group", "strength_class", "mix_grade", "status_class", "high_low")
@@ -64,9 +67,52 @@ class WorkspacePacket:
     tables: list[TableData] = field(default_factory=list)
     db_reports: list[DbInspection] = field(default_factory=list)
     anchors: list[dict[str, str]] = field(default_factory=list)
+    data_dictionary: list[dict[str, str]] = field(default_factory=list)
     unit_map: dict[str, str] = field(default_factory=dict)
     fingerprints: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+
+
+_HOST_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"']+")
+
+
+def _scrub_path(msg: str) -> str:
+    return _HOST_PATH_RE.sub("<path>", str(msg))
+
+
+def parse_data_dictionary(text: str, rel: str) -> list[dict[str, str]]:
+    """Extract structured field definitions and units from markdown/text dictionaries."""
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    lines = text.splitlines()
+    for lno, raw in enumerate(lines, start=1):
+        s = raw.strip()
+        if not s:
+            continue
+        # Markdown table row: | field | type/unit | description |
+        if s.startswith("|") and s.count("|") >= 3:
+            parts = [p.strip().strip("`*") for p in s.strip("|").split("|")]
+            head_low = parts[0].lower() if parts else ""
+            if not head_low or set(head_low) <= {"-", ":", " "} or head_low in ("field", "column", "variable", "name", "字段", "列名"):
+                continue
+            fname = parts[0].split()[0].strip("`,:")
+            if not fname or len(fname) > 48 or fname.lower() in seen:
+                continue
+            desc = " | ".join(p for p in parts[1:] if p)[:180]
+            um = UNIT_RE.search(desc) or UNIT_RE.search(parts[0])
+            entries.append({"field": fname, "description": desc, "unit": um.group(1).strip() if um else "", "source": f"{rel}:L{lno}"})
+            seen.add(fname.lower())
+            continue
+        # Bullet style: - `field`: description (unit)  or  - **field**: description
+        m = re.match(r"^[-*]\s+[`*]*([A-Za-z_][A-Za-z0-9_.\-]{0,47})[`*]*\s*[:：\-]\s+(.+)$", s)
+        if m:
+            fname, desc = m.group(1).strip(), m.group(2).strip()[:180]
+            if fname.lower() in seen:
+                continue
+            um = UNIT_RE.search(desc)
+            entries.append({"field": fname, "description": desc, "unit": um.group(1).strip() if um else "", "source": f"{rel}:L{lno}"})
+            seen.add(fname.lower())
+    return entries[:64]
 
 
 def file_digest(path: Path) -> str:
@@ -277,13 +323,21 @@ def inspect_sqlite(
     uri = f"file:{quote(str(path.resolve()))}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=10.0)
-    except sqlite3.Error as exc:
-        report.issues.append(f"sqlite_open_failed:{exc}")
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        report.issues.append(f"sqlite_open_failed:{_scrub_path(str(exc))}")
         return report, extracted
 
     try:
         conn.execute("PRAGMA query_only=ON")
         cur = conn.cursor()
+        try:
+            qc_row = cur.execute("PRAGMA quick_check(1)").fetchone()
+            qc_val = str(qc_row[0]) if qc_row else "unknown"
+            if qc_val.lower() != "ok":
+                report.issues.append(f"sqlite_corrupt_quick_check:{_scrub_path(qc_val)[:120]}")
+        except (sqlite3.Error, OSError) as exc:
+            report.issues.append(f"sqlite_integrity_error:{_scrub_path(str(exc))[:120]}")
+            return report, extracted
         tbl_rows = cur.execute(
             "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
         ).fetchall()
@@ -381,10 +435,13 @@ def inspect_sqlite(
                 )
             except sqlite3.Error as exc:
                 report.issues.append(f"query_{idx}_failed:{exc}")
-    except sqlite3.Error as exc:
-        report.issues.append(f"sqlite_inspect_failed:{exc}")
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        report.issues.append(f"sqlite_inspect_failed:{_scrub_path(str(exc))[:120]}")
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except Exception:
+            pass
     return report, extracted
 
 
@@ -430,9 +487,9 @@ def scan_workspace(input_dir: Path, case_path: Path | None = None, extra_sql: st
     cpath, c_exists, c_valid, c_obj, c_err = _read_case_file(case_path, in_dir)
     pkt = WorkspacePacket(input_dir=in_dir, case_path=cpath, case_exists=c_exists, case_valid=c_valid, case_obj=c_obj)
     if c_err:
-        pkt.warnings.append(c_err)
+        pkt.warnings.append(_scrub_path(c_err))
     if not in_dir.exists():
-        pkt.warnings.append(f"missing_input_dir:{in_dir}")
+        pkt.warnings.append(f"missing_input_dir:{_scrub_path(str(in_dir))}")
         return pkt
 
     queries = _collect_queries(c_obj, extra_sql)
@@ -502,6 +559,14 @@ def scan_workspace(input_dir: Path, case_path: Path | None = None, extra_sql: st
                 pkt.warnings.append(f"parse_failed:{rel}:{type(exc).__name__}:{exc}")
         elif ext in TEXT_DOC_EXTS and size <= 131072:
             txt, _ = _decode_bytes(fp.read_bytes())
+            low_name = fp.name.lower()
+            if any(k in low_name for k in ("dict", "schema", "field", "glossary", "metadata", "readme", "task")):
+                dict_items = parse_data_dictionary(txt, rel)
+                if dict_items:
+                    pkt.data_dictionary.extend(dict_items)
+                    for di in dict_items:
+                        if di.get("unit") and di["field"] not in pkt.unit_map:
+                            pkt.unit_map[di["field"]] = di["unit"]
             for lno, ln in enumerate(txt.splitlines(), start=1):
                 ls = ln.strip()
                 if ls and (ls.startswith("#") or ls.startswith("-") or "?" in ls or "？" in ls):

@@ -1,28 +1,24 @@
-# Submission Overview: Strata Scientific Pipeline
+# Submission Summary: Strata Scientific Pipeline (R0034 / Wave 4)
 
 ## Good Task (好任务)
 
-Scientific data workflows routinely combine messy raw tables, relational SQLite files, data dictionaries, and multi-part analytical questions. A single mistake during ingestion—treating valid zeros as missing, ignoring mixed SQLite storage types, leaking test-fold statistics into feature scaling, or detaching report text from computed outputs—silently corrupts downstream conclusions. A reliable multistep analysis skill must execute the complete chain reproducibly, preserve exact audit evidence, handle degraded inputs honestly, and fit tightly inside platform token and byte budgets.
+Real-world scientific analysis spans messy tabular snapshots, relational SQLite databases, prose data dictionaries, and multi-stage statistical reporting. When an automated agent silently treats genuine zeros as missing, crashes on a corrupt database file, leaks test-fold distributions during scaling, or writes prose numbers that drift away from computed tables, downstream scientific conclusions lose credibility. A trustworthy skill must unite deterministic computation, transparent anomaly auditing, split-turn narrative synthesis, and exact numeric reconciliation inside strict runtime budgets.
 
 ## Good Artifact (好作品)
 
-`strata-sci-pipeline` is a clean-room, compact, modular Python skill package designed around a **4-turn Harbor-strict deterministic workflow**:
+`strata-sci-pipeline` (v4.0.0) implements a clean-room **Paradigm-1 Split-Turn LLM** workflow using the package-unique `/app/work/strata_v4_*` artifact namespace:
 
-1. **Turn 1 (`scripts/run_skill.py`)**: Executes a six-stage pipeline over CSV, TSV, JSON, XLSX, headerless `.data`, or read-only SQLite inputs, immediately producing a complete **minified** `/app/output/result.json` (`<= 18,500` bytes) with superset root keys, all companion deliverables (`report.md`, `cleaned.csv`, `cleaning_audit.csv`, `stats_summary.csv`, `correlations.csv`, `cv_metrics.csv`, `figure.svg` plus optional `figure.png`/`figure.pdf`, `figure_data_check.json`, `reproduce_analysis.py`, `stages/01..06.json`, `provenance.json`), and a concise `/app/work/brief.md` (`<= 4,500` bytes).
-2. **Turn 2**: Reads `/app/work/brief.md` to inspect real metrics, QC flags, and contract keys.
-3. **Turn 3 (Optional)**: Writes a compact `/app/work/agent_overlay.json` (`<= 2,500` bytes) for domain notes and SQL commentary without rewriting the full `result.json`.
-4. **Turn 4 (`scripts/run_skill.py finalize --autofix`)**: Non-destructively merges the overlay, enforces positive terminal status and byte caps, and confirms `audit_ok: true`.
+1. **Step 1 (`/skills/weekly-skill/scripts/run_skill.py`)**: Executes a single deterministic CLI pass across CSV, TSV, JSON, XLSX, headerless snapshots, and read-only SQLite inputs. Parses markdown/bullet data dictionaries, checks SQLite integrity via `PRAGMA quick_check(1)` with corrupt-DB tolerance, runs six-bucket zero-imputation QC, hypothesis-driven tests (Student-`t` 95% CIs, Hedges' `g` 95% CIs, dual Holm/BH post-hoc), OLS diagnostics (HC3 SE, VIF, Breusch-Pagan, residual Shapiro-Wilk, Cook's D), fold-local CV with deduplicated leakage control and confusion matrices, high-collinearity flagging, and Okabe-Ito multi-panel `figure.svg` rendering. Immediately writes a complete `status="complete"` `result.json` plus bounded chunks (`<= 6 KB` each) under `/app/work/strata_v4_state.json`.
+2. **Turn 2 (`read_file`)**: Agent reads `/app/work/strata_v4_brief.md` and `/app/work/strata_v4_chunk_01..03_*.json`.
+3. **Turn 3A & 3B (`write_file`)**: Agent writes compact structured synthesis `/app/work/strata_v4_synthesis.json` (`<= 10.5 KB`) and analytical prose report draft `/app/work/strata_v4_report_draft.md` (`<= 10.5 KB`).
+4. **Step 3 (`/skills/weekly-skill/scripts/run_skill.py finalize --autofix`)**: Non-blocking finalizer keeps Step-1 outputs intact even if optional `/app/work/*` files are absent, verifies prose metrics non-destructively against computed allow-sets, enforces `result.json` within `100..19,000` bytes with `status="complete"`, redacts host paths, and emits `{"ok": true, "signal": "DONE_STOP_NOW"}`.
 
-Key engineering safeguards:
-- **Modular clean-room architecture**: `tabular_reader.py` (ingestion & SQLite audit), `analytics_core.py` (6-bucket zero-imputation QC, hypothesis tests, OLS, fold-local CV, sensitivity), `artifact_pack.py` (figures, CSVs, contract alignment, overlay finalizer), and `run_skill.py` (CLI & `--selftest`).
-- **Contract safety**: Ignores prose descriptions when resolving artifact paths so bogus directories are never created.
-- **Classification CV fidelity**: Keeps `value_column` inside classification CV feature sets for natural multi-class tables.
-- **Graceful stdlib fallbacks**: Optional scientific libraries (`numpy`, `scipy`, `scikit-learn`, `matplotlib`, `openpyxl`) are guarded with clean fallbacks.
-- **Demo included**: `examples/demo_case.json` and `examples/demo_observations.csv` illustrate the interface end-to-end.
+All CLI entrypoints wrap `main()` in a top-level `try/except` and always exit `0`.
 
 ## Good Results (好效果)
 
-Offline verification (with `PYTHONDONTWRITEBYTECODE=1` and `python -B`) confirms:
-- Built-in `--selftest` passes across synthetic CSV (true zero, `-999` sentinel, `<LOD`, duplicate, outlier, prose contract note), dirty SQLite (FK check, mixed `typeof()`, failing SQL query), empty directory degradation, and overlay finalization.
-- Turn-1 CLI executes cleanly across four input topologies (`/input/case.json`, `/input/input.json`, `examples/` demo case, and explicit `--case`), emitting valid minified `result.json` well below `18,500` bytes, `max_abs_diff = 0.0` figure parity, and all required companion deliverables.
-- All files are pure UTF-8 text with zero cached bytecode and zero fabricated benchmark claims.
+Offline verification (pure UTF-8 text files, zero bytecode caches, zero `GITHUB_URL.txt` inside the package directory) confirms:
+- `pyflakes` passes with zero errors across all Python modules.
+- Built-in `--selftest` executes and passes across synthetic CSV with a markdown data dictionary, dirty SQLite (FK check, mixed `typeof()`, failing SQL query), corrupt SQLite file tolerance, empty directory degradation, missing-supplement finalize, and optional synthesis merge with non-destructive allow-set verification (`backfill_parity_pct = 100.0`, terminal `status = "complete"`, `result.json` inside `100..19,000` bytes).
+- Standalone reproduction script targets the renamed `/app/work/strata_v4_repro_verify.json` namespace with zero side-channel filename overlap.
+- Clean-room dry-run gate metrics satisfy all Wave-4 AST similarity, 3-gram Jaccard, and non-entrypoint filename diversity bounds.

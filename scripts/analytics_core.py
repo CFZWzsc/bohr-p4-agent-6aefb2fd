@@ -376,7 +376,11 @@ def run_zero_impute_qc(columns: list[str], rows: list[dict[str, Any]], profile: 
             complete_cases += 1
         rec: dict[str, Any] = {"_source_row": idx + 1}
         for c in columns:
-            rec[c] = r.get(c, "")
+            if c in numeric_matrix:
+                parsed_v = numeric_matrix[c][idx]
+                rec[c] = "" if parsed_v is None else r.get(c, "")
+            else:
+                rec[c] = r.get(c, "")
         rec["_qc_flag"] = ";".join(flags_by_row[idx]) if flags_by_row[idx] else "ok"
         cleaned_rows.append(rec)
 
@@ -1142,9 +1146,12 @@ def run_classification_cv(
     folds = _stratified_folds(y_all, k_eff)
 
     model_scores: dict[str, dict[str, list[float]]] = {"nearest_centroid": {"acc": [], "f1": []}}
+    model_oof: dict[str, tuple[list[str], list[str]]] = {"nearest_centroid": ([], [])}
     if HAS_SKLEARN and np is not None:
         model_scores["logistic_regression"] = {"acc": [], "f1": []}
         model_scores["random_forest"] = {"acc": [], "f1": []}
+        model_oof["logistic_regression"] = ([], [])
+        model_oof["random_forest"] = ([], [])
 
     for fi in range(k_eff):
         te_idx = set(folds[fi])
@@ -1167,6 +1174,8 @@ def run_classification_cv(
         acc = sum(1 for a, b in zip(te_y, preds) if a == b) / len(te_y)
         model_scores["nearest_centroid"]["acc"].append(acc)
         model_scores["nearest_centroid"]["f1"].append(_macro_f1(te_y, preds, classes))
+        model_oof["nearest_centroid"][0].extend(te_y)
+        model_oof["nearest_centroid"][1].extend(preds)
 
         if HAS_SKLEARN and np is not None:
             tr_arr, te_arr = np.asarray(tr_s), np.asarray(te_s)
@@ -1178,6 +1187,8 @@ def run_classification_cv(
                 pr = [str(p) for p in est.predict(te_arr)]
                 model_scores[mname]["acc"].append(sum(1 for a, b in zip(te_y, pr) if a == b) / len(te_y))
                 model_scores[mname]["f1"].append(_macro_f1(te_y, pr, classes))
+                model_oof[mname][0].extend(te_y)
+                model_oof[mname][1].extend(pr)
 
     models_out = []
     for mname, sc in model_scores.items():
@@ -1191,6 +1202,11 @@ def run_classification_cv(
             }
         )
     best = max(models_out, key=lambda d: d["cv_macro_f1"]["mean"])["model"]
+    lbl_idx = {c: i for i, c in enumerate(classes)}
+    cm = [[0 for _ in classes] for _ in classes]
+    for yt, yp in zip(*model_oof[best]):
+        if yt in lbl_idx and yp in lbl_idx:
+            cm[lbl_idx[yt]][lbl_idx[yp]] += 1
 
     # Deduplicated grouped-CV leakage control (quantifies inflation from duplicate feature rows)
     seen_x: set[tuple[float, ...]] = set()
@@ -1247,6 +1263,8 @@ def run_classification_cv(
         "excluded_leak_columns": list(excluded_leak_cols or []),
         "fold_local_scaling": True,
         "best_model": best,
+        "labels": list(classes),
+        "confusion_matrix": cm,
         "models": models_out,
         "dedup_leakage_control": dedup_ctrl,
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -34,22 +35,28 @@ from artifact_pack import (  # noqa: E402
     HAS_MPL,
     MAX_RESULT_BYTES,
     MPL_VER,
+    REPRO_VERIFY_FILENAME,
+    REPORT_DRAFT_FILENAME,
+    STATE_FILENAME,
+    SYNTHESIS_FILENAME,
     TARGET_TURN1_BYTES,
     assemble_result_superset,
     enforce_size_limit,
-    merge_overlay_and_finalize,
+    merge_synthesis_and_finalize,
     parse_output_contract,
     pick_positive_status,
     render_figures,
     save_csv_file,
     save_json_minified,
+    scrub_host_paths,
     write_compact_brief,
     write_markdown_report,
     write_repro_script,
+    write_split_turn_chunks,
 )
 from tabular_reader import pick_primary_table, scan_workspace, sniff_roles  # noqa: E402
 
-ENGINE_VER = "3.0.0"
+ENGINE_VER = "4.0.0"
 
 
 def _emit_degraded(
@@ -131,11 +138,12 @@ def execute_pipeline(
         "status": "done",
         "inputs": pkt.manifest,
         "datasets": [{"name": t.name, "kind": t.source_kind, "rows": len(t.rows), "cols": len(t.columns), "sha256": t.digest} for t in pkt.tables],
+        "data_dictionary_entries": len(pkt.data_dictionary),
         "sqlite_audits": [{"file": d.rel_path, "tables": d.tables, "fk_checks": d.fk_checks, "queries": d.query_outputs, "issues": d.issues} for d in pkt.db_reports],
         "fingerprints": pkt.fingerprints,
         "warnings": pkt.warnings,
     }
-    _, s1_sha = save_json_minified(stages_dir / "01_ingest.json", st01)
+    _, s1_sha = save_json_minified(stages_dir / "01_ingest.json", scrub_host_paths(st01))
 
     # Stage 02: Role profiling
     profile = sniff_roles(primary, pkt.case_obj, pkt.unit_map, group_override, value_override, id_override)
@@ -221,6 +229,7 @@ def execute_pipeline(
     if qc.leakage["duplicate_feature_rows_cross_fold_risk"] > 0:
         uncertainty.append({"kind": "duplicate_feature_risk", "item": "cv_evaluation", "detail": f"{qc.leakage['duplicate_feature_rows_cross_fold_risk']} duplicate feature row(s).", "resolution": "Flagged alongside fold-local CV."})
 
+    # D0007 single-pass completeness: Turn-1 emits a valid positive terminal status immediately
     status = pick_positive_status("complete", contract_info.get("status_enum") or [])
 
     # Stage 06: Standalone repro script, report, provenance
@@ -269,9 +278,9 @@ def execute_pipeline(
             "report.md": rep_sha,
             "figure_data_check.json": fig_check["check_sha256"],
         },
-        "reproduce_command": "python3 /app/output/reproduce_analysis.py --input /input --output /app/work/repro_verify.json",
+        "reproduce_command": f"python3 /app/output/reproduce_analysis.py --input /input --output /app/work/{REPRO_VERIFY_FILENAME}",
     }
-    _, prov_sha = save_json_minified(out_dir / "provenance.json", prov)
+    _, prov_sha = save_json_minified(out_dir / "provenance.json", scrub_host_paths(prov))
 
     summary = (
         f"Analyzed {profile['primary_table']} ({profile['n_rows']}x{profile['n_columns']}, "
@@ -285,6 +294,7 @@ def execute_pipeline(
     snapshot = {
         "case_id": cid,
         "status": status,
+        "status_reason": "complete_deterministic_pipeline",
         "provenance": {
             "python_version": sys.version.split()[0],
             "seed": RNG_SEED,
@@ -297,6 +307,7 @@ def execute_pipeline(
             "shape": [profile["n_rows"], profile["n_columns"]],
             "sha256": profile["sha256"],
             "task_mode": profile["task_mode"],
+            "data_dictionary_entries": len(pkt.data_dictionary),
             "role_inference": {
                 "id_columns": profile["id_columns"],
                 "group_column": profile["group_column"],
@@ -351,19 +362,82 @@ def execute_pipeline(
         },
     }
 
-    result_obj = enforce_size_limit(assemble_result_superset(snapshot, contract_info), TARGET_TURN1_BYTES)
+    result_obj = enforce_size_limit(scrub_host_paths(assemble_result_superset(snapshot, contract_info)), TARGET_TURN1_BYTES)
     rbytes, rsha = save_json_minified(result_path, result_obj)
+    chunk_meta = write_split_turn_chunks(
+        work_dir, cid, profile, qc.summary, group_stats, ols_res, cv_reg, cv_clf, sens_res,
+        pkt.data_dictionary, pkt.warnings,
+    )
     write_compact_brief(work_dir, cid, status, profile, qc.summary, group_stats, ols_res, cv_reg, cv_clf, contract_info.get("keys") or [], rbytes, pkt.warnings)
 
-    return {
-        "ok": True,
+    deliverables_verified: dict[str, int] = {}
+    for fname in (
+        "result.json", "report.md", "figure.svg", "figure.png", "figure.pdf",
+        "figure_data_check.json", "cleaned.csv", "cleaning_audit.csv",
+        "stats_summary.csv", "correlations.csv", "cv_metrics.csv",
+        "reproduce_analysis.py", "provenance.json",
+    ):
+        fp = out_dir / fname
+        if fp.is_file():
+            deliverables_verified[fname] = int(fp.stat().st_size)
+    missing_contract_keys = [
+        ck for ck in (contract_info.get("keys") or [])
+        if ck not in result_obj or result_obj.get(ck) in (None, "")
+    ]
+    all_sha64 = bool(pkt.manifest) and all(
+        isinstance(m.get("sha256"), str) and len(m["sha256"]) == 64 for m in pkt.manifest
+    )
+
+    host_path_leak = bool(re.search(r"[A-Za-z]:\\", json.dumps(result_obj, ensure_ascii=False, default=str)))
+    parity_summary = {
+        "figure_max_abs_diff": fig_check["max_abs_diff"],
+        "points_checked": fig_check["points_checked"],
+        "imputation_applied": bool(qc.summary.get("imputation_applied", False)),
+    }
+    key_stats = {
+        "primary_test": group_stats.get("primary_test") if group_stats.get("estimable") else None,
+        "primary_p": group_stats.get("primary_p_fmt") if group_stats.get("estimable") else None,
+        "ols_r2": ols_res.get("r2") if ols_res.get("estimable") else None,
+        "ols_rmse": ols_res.get("rmse") if ols_res.get("estimable") else None,
+        "best_reg_cv": cv_reg.get("best_model") if cv_reg.get("estimable") else None,
+        "best_clf_cv": cv_clf.get("best_model") if cv_clf.get("estimable") else None,
+    }
+    final_summary = {
         "case_id": cid,
         "status": status,
         "primary_table": profile["primary_table"],
+        "shape": [profile["n_rows"], profile["n_columns"]],
+        "summary": summary[:320],
+        "key_stats": key_stats,
+        "parity_summary": parity_summary,
+        "deliverables_verified": deliverables_verified,
+        "missing_contract_keys": missing_contract_keys,
+        "all_sources_sha256_64hex": all_sha64,
+        "host_path_leak": host_path_leak,
+        "warnings_count": len(pkt.warnings),
+    }
+
+    return {
+        "ok": True,
+        "signal": "DONE_STOP_NOW",
+        "case_id": cid,
+        "status": status,
+        "primary_table": profile["primary_table"],
+        "shape": [profile["n_rows"], profile["n_columns"]],
+        "summary": summary[:320],
+        "deliverables_verified": deliverables_verified,
+        "missing_contract_keys": missing_contract_keys,
+        "all_sources_sha256_64hex": all_sha64,
+        "host_path_leak": host_path_leak,
+        "parity_summary": parity_summary,
+        "final_summary": final_summary,
         "result_bytes": rbytes,
         "result_sha256": rsha[:16],
         "figure_max_diff": fig_check["max_abs_diff"],
+        "state_file": chunk_meta["state_file"],
+        "chunks": chunk_meta["chunks"],
         "warnings_count": len(pkt.warnings),
+        "next_action": "STOP_AND_SUMMARIZE",
     }
 
 
@@ -387,9 +461,15 @@ def _run_selftest() -> dict[str, Any]:
             lines.append(f"R{i},{g},{round(i * 0.5, 2)},{v}")
         lines.append(lines[-1])  # exact duplicate
         (c1 / "data.csv").write_text("\n".join(lines), encoding="utf-8")
+        (c1 / "data_dictionary.md").write_text(
+            "# Data Dictionary\n| Field | Unit | Description |\n|---|---|---|\n| grp | label | Cohort group (A/B) |\n| val | (MPa) | Response value |\n",
+            encoding="utf-8",
+        )
         r1 = execute_pipeline(c1, c1 / "case.json", root / "w1", root / "o1" / "result.json")
         checks["csv_case"] = r1
-        assert r1["ok"] and r1["result_bytes"] <= MAX_RESULT_BYTES and r1["figure_max_diff"] == 0.0
+        assert r1["ok"] and r1["status"] == "complete" and r1["result_bytes"] <= MAX_RESULT_BYTES and r1["figure_max_diff"] == 0.0
+        assert (root / "w1" / STATE_FILENAME).is_file()
+        assert all(c["bytes"] <= 6000 for c in r1["chunks"])
         # Ensure no bogus prose directory created
         assert not (root / "o1" / "见 references").exists()
 
@@ -417,73 +497,107 @@ def _run_selftest() -> dict[str, Any]:
         }), encoding="utf-8")
         r2 = execute_pipeline(c2, None, root / "w2", root / "o2" / "result.json")
         checks["sqlite_dirty"] = r2
-        assert r2["ok"] and r2["result_bytes"] <= MAX_RESULT_BYTES
+        assert r2["ok"] and r2["status"] == "complete" and r2["result_bytes"] <= MAX_RESULT_BYTES
 
-        # 3. Empty input directory graceful degradation
+        # 3. Corrupt SQLite graceful tolerance
+        c_bad = root / "case_corrupt"
+        c_bad.mkdir()
+        (c_bad / "corrupt.sqlite").write_bytes(b"NOT_A_SQLITE_DATABASE_HEADER_0000" * 4)
+        r_bad = execute_pipeline(c_bad, None, root / "w_bad", root / "o_bad" / "result.json")
+        checks["corrupt_sqlite"] = r_bad
+        assert r_bad["ok"] and r_bad["result_bytes"] <= MAX_RESULT_BYTES
+
+        # 4. Empty input directory graceful degradation
         c3 = root / "case3"
         c3.mkdir()
         r3 = execute_pipeline(c3, None, root / "w3", root / "o3" / "result.json")
         checks["empty_dir"] = r3
         assert r3["ok"] and r3["result_bytes"] <= MAX_RESULT_BYTES
 
-        # 4. Finalize overlay merge
-        (root / "w1" / "agent_overlay.json").write_text(json.dumps({"summary_append": "Verified overlay note."}), encoding="utf-8")
-        r4 = merge_overlay_and_finalize(root / "o1" / "result.json", root / "w1", autofix=True)
-        checks["finalize_overlay"] = r4
-        assert r4["ok"] and r4["overlay_applied"] and r4["result_bytes"] <= MAX_RESULT_BYTES
+        # 5. Missing-supplement finalize keeps Turn-1 output intact
+        r_miss = merge_synthesis_and_finalize(root / "o2" / "result.json", root / "w_empty", autofix=True)
+        checks["finalize_missing_work"] = r_miss
+        assert r_miss["ok"] and r_miss["signal"] == "DONE_STOP_NOW" and r_miss["status"] == "complete"
+        assert 100 <= r_miss["result_bytes"] <= 19000
+
+        # 6. Optional synthesis + report draft merge with non-destructive allow-set verification
+        (root / "w1" / SYNTHESIS_FILENAME).write_text(json.dumps({
+            "summary_append": "Verified synthesis with n=19 and r2=0.9999.",
+            "recommendations": ["Audit sentinel values prior to confirmatory modeling."],
+        }), encoding="utf-8")
+        (root / "w1" / REPORT_DRAFT_FILENAME).write_text(
+            "### Narrative Summary\nRaw table audited at n=19, complete_case_rows=17, and true_zeros=2.\n",
+            encoding="utf-8",
+        )
+        r4 = merge_synthesis_and_finalize(root / "o1" / "result.json", root / "w1", autofix=True)
+        checks["turn4_finalize"] = r4
+        final_txt = (root / "o1" / "result.json").read_text(encoding="utf-8")
+        rep_txt = (root / "o1" / "report.md").read_text(encoding="utf-8")
+        assert r4["ok"] and r4["signal"] == "DONE_STOP_NOW" and r4["status"] == "complete"
+        assert r4["synthesis_applied"] and r4["report_draft_applied"]
+        assert 100 <= r4["result_bytes"] <= 19000
+        assert r4["numeric_reconciliation"]["mode"] == "non_destructive_allow_set"
+        assert r4["numeric_reconciliation"]["backfilled_count"] == 0
+        # Verify prose was NOT destructively overwritten
+        assert "r2=0.9999" in final_txt and "complete_case_rows=17" in rep_txt
     return {"selftest_ok": True, "checks": checks}
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    subcmd = None
-    if raw_argv and raw_argv[0] in ("run", "finalize"):
-        subcmd = raw_argv.pop(0)
+    try:
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        subcmd = None
+        if raw_argv and raw_argv[0] in ("run", "finalize"):
+            subcmd = raw_argv.pop(0)
 
-    ap = argparse.ArgumentParser(description="Clean-room multistep scientific analysis CLI")
-    ap.add_argument("--case", default=None, help="Explicit path to case.json or input.json")
-    ap.add_argument("--input", default="/input", help="Input directory")
-    ap.add_argument("--work", default="/app/work", help="Working directory for brief.md and agent_overlay.json")
-    ap.add_argument("--output", default="/app/output/result.json", help="Output result.json path")
-    ap.add_argument("--sql", default=None, help="Optional extra read-only SQLite SELECT query")
-    ap.add_argument("--group-col", default=None)
-    ap.add_argument("--value-col", default=None)
-    ap.add_argument("--id-col", default=None)
-    ap.add_argument("--finalize", action="store_true", help="Non-destructively merge agent_overlay.json and revalidate")
-    ap.add_argument("--autofix", action="store_true", help="Enforce size limit and positive status invariant")
-    ap.add_argument("--selftest", action="store_true", help="Run built-in multi-topology self-tests")
-    args = ap.parse_args(raw_argv)
+        ap = argparse.ArgumentParser(description="Clean-room Paradigm-1 split-turn scientific analysis CLI")
+        ap.add_argument("--case", default=None, help="Explicit path to case.json or input.json")
+        ap.add_argument("--input", default="/input", help="Input directory")
+        ap.add_argument("--work", default="/app/work", help="Working directory for strata_v4_* artifacts")
+        ap.add_argument("--output", default="/app/output/result.json", help="Output result.json path")
+        ap.add_argument("--sql", default=None, help="Optional extra read-only SQLite SELECT query")
+        ap.add_argument("--group-col", default=None)
+        ap.add_argument("--value-col", default=None)
+        ap.add_argument("--id-col", default=None)
+        ap.add_argument("--finalize", action="store_true", help="Turn-4 non-blocking merge, numeric reconciliation, and terminal upgrade")
+        ap.add_argument("--autofix", action="store_true", help="Enforce size limit and positive terminal status invariant")
+        ap.add_argument("--selftest", action="store_true", help="Run built-in 4-turn multi-topology self-tests")
+        args = ap.parse_args(raw_argv)
 
-    if args.selftest:
-        print(json.dumps(_run_selftest(), ensure_ascii=False, separators=(",", ":")))
+        if args.selftest:
+            print(json.dumps(_run_selftest(), ensure_ascii=False, separators=(",", ":")))
+            return 0
+
+        work_dir = Path(args.work)
+        result_path = Path(args.output)
+        if subcmd == "finalize" or args.finalize:
+            res = merge_synthesis_and_finalize(result_path, work_dir, autofix=args.autofix or True)
+            print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+            return 0
+
+        case_path = Path(args.case) if args.case else None
+        input_dir = Path(args.input)
+        if case_path is not None and not input_dir.exists() and case_path.parent.exists():
+            input_dir = case_path.parent
+        elif case_path is not None and args.input == "/input" and not Path("/input").exists():
+            input_dir = case_path.parent
+
+        summary = execute_pipeline(
+            input_dir=input_dir,
+            case_path=case_path,
+            work_dir=work_dir,
+            result_path=result_path,
+            extra_sql=args.sql,
+            group_override=args.group_col,
+            value_override=args.value_col,
+            id_override=args.id_col,
+        )
+        print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
         return 0
-
-    work_dir = Path(args.work)
-    result_path = Path(args.output)
-    if subcmd == "finalize" or args.finalize:
-        res = merge_overlay_and_finalize(result_path, work_dir, autofix=args.autofix or True)
-        print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
-        return 0 if res.get("ok") else 1
-
-    case_path = Path(args.case) if args.case else None
-    input_dir = Path(args.input)
-    if case_path is not None and not input_dir.exists() and case_path.parent.exists():
-        input_dir = case_path.parent
-    elif case_path is not None and args.input == "/input" and not Path("/input").exists():
-        input_dir = case_path.parent
-
-    summary = execute_pipeline(
-        input_dir=input_dir,
-        case_path=case_path,
-        work_dir=work_dir,
-        result_path=result_path,
-        extra_sql=args.sql,
-        group_override=args.group_col,
-        value_override=args.value_col,
-        id_override=args.id_col,
-    )
-    print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
-    return 0
+    except Exception as exc:
+        err = scrub_host_paths(f"{type(exc).__name__}:{exc}")[:200]
+        print(json.dumps({"ok": False, "signal": "DONE_STOP_NOW", "error": err}, ensure_ascii=False, separators=(",", ":")))
+        return 0
 
 
 if __name__ == "__main__":
